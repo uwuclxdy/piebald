@@ -181,7 +181,6 @@ jobs:
         env:
           AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
           AUR_USERNAME: ${{ secrets.AUR_USERNAME }}
-          AUR_EMAIL: ${{ secrets.AUR_EMAIL }}
         run: |
           set -Eeuo pipefail
           umask 077
@@ -249,7 +248,7 @@ jobs:
           cp PKGBUILD .SRCINFO "$aur_repo/"
           cd "$aur_repo"
           git config user.name "$AUR_USERNAME"
-          git config user.email "$AUR_EMAIL"
+          git config user.email "37777261+uwuclxdy@users.noreply.github.com"
           git add PKGBUILD .SRCINFO
           if git diff --cached --quiet; then
             echo "AUR already in sync"
