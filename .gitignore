@@ -1,0 +1,7 @@
+# makepkg build output
+src/
+pkg/
+*.pkg.tar.*
+
+# source updpkgsums / makepkg fetches into the workspace
+*.deb
