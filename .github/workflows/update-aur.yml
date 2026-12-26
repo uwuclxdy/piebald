@@ -1,3 +1,6 @@
+# Third-party Actions are SHA-pinned because this workflow holds an AUR push credential:
+# a tag pin (`@v6`) lets a compromised upstream tag exfiltrate the secret.
+
 name: Update AUR Package
 
 on:
@@ -8,87 +11,278 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: update-aur
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
   update:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      # `ref` resolves the branch tip at checkout time. Without it a re-run replays the run's
+      # pinned head_sha, rebuilds a commit the successful attempt already pushed, and the
+      # push comes back non-fast-forward.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
+        with:
+          ref: ${{ github.ref_name }}
+          # Full history: the push step rebases on conflict, which a depth-1 clone cannot do.
+          fetch-depth: 0
 
       - name: Check for new version
-        id: version
-        run: |
-          LATEST=$(curl -sL https://api.github.com/repos/Piebald-AI/piebald-issues/releases/latest | jq -r '.tag_name // empty' | sed 's/^v//')
-          if [ -z "$LATEST" ]; then
-            echo "::warning::Could not fetch latest version from GitHub API"
-            echo "updated=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          CURRENT=$(grep '^pkgver=' PKGBUILD | cut -d= -f2)
-          echo "latest=$LATEST" >> "$GITHUB_OUTPUT"
-          echo "current=$CURRENT" >> "$GITHUB_OUTPUT"
-          if [ "$LATEST" != "$CURRENT" ]; then
-            echo "updated=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "updated=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Update PKGBUILD
-        if: steps.version.outputs.updated == 'true'
+        id: check
         env:
-          NEW_VER: ${{ steps.version.outputs.latest }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          DEB_URL="https://github.com/Piebald-AI/piebald-issues/releases/download/v${NEW_VER}/Piebald_${NEW_VER}_amd64.deb"
-          HTTP_CODE=$(curl -sL -o /tmp/piebald.deb -w '%{http_code}' "$DEB_URL")
-          if [ "$HTTP_CODE" != "200" ]; then
-            echo "::error::Failed to download .deb (HTTP $HTTP_CODE): $DEB_URL"
+          set -Eeuo pipefail
+          url="https://api.github.com/repos/Piebald-AI/piebald-issues/releases?per_page=100"
+          # Authenticated read raises the anon 60 req/hr/IP cap that shared runners share.
+          if ! body=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "$url"); then
+            echo "::error::could not fetch releases from $url"
             exit 1
           fi
-          SHA256=$(sha256sum /tmp/piebald.deb | cut -d' ' -f1)
-          sed -i "s/^pkgver=.*/pkgver=${NEW_VER}/" PKGBUILD
-          sed -i "s/^pkgrel=.*/pkgrel=1/" PKGBUILD
-          sed -i "s/^sha256sums=.*/sha256sums=('${SHA256}')/" PKGBUILD
+          # /releases/latest picks by the date of the commit a release points at, and
+          # upstream's recent releases share one date, so take the highest tag instead.
+          if ! tags=$(jq -r '.[] | select(.draft | not) | select(.prerelease | not) | .tag_name' <<<"$body"); then
+            echo "::error::unexpected releases response from $url"
+            exit 1
+          fi
+          if [[ -z "$tags" ]]; then
+            echo "::error::no full releases found at $url"
+            exit 1
+          fi
 
-      - name: Generate .SRCINFO
-        if: steps.version.outputs.updated == 'true'
+          mapfile -t tags <<<"$tags"
+          versions=()
+          for tag in "${tags[@]}"; do
+            ver="${tag#v}"
+            # Shape gate: a malformed tag must fail here rather than land in a PKGBUILD that
+            # gets pushed to the AUR. Digits and dots only also keep sed metacharacters out,
+            # and no leading zeros keep sort -V in line with pacman's version order.
+            if ! [[ "$ver" =~ ^(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*))*$ ]]; then
+              echo "::error::rejected upstream tag '$tag': expected digits and dots, no leading zeros in a part"
+              exit 1
+            fi
+            versions+=("$ver")
+          done
+          latest=$(printf '%s\n' "${versions[@]}" | sort -V | tail -n1)
+
+          current=$(grep '^pkgver=' PKGBUILD | cut -d= -f2)
+          if [[ "$latest" == "$current" ]]; then
+            echo "PKGBUILD already at $current"
+            {
+              echo "update=false"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          lowest=$(printf '%s\n%s\n' "$current" "$latest" | sort -V | head -n1)
+          if [[ "$lowest" != "$current" ]]; then
+            echo "::error::upstream withdrew $current: highest full release is $latest, below pkgver $current"
+            exit 1
+          fi
+          echo "new version: $latest (was $current)"
+          {
+            echo "update=true"
+            echo "ver=$latest"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Bump PKGBUILD
+        if: steps.check.outputs.update == 'true'
+        env:
+          VER: ${{ steps.check.outputs.ver }}
         run: |
-          docker run --rm -v "$PWD:/pkg" archlinux:base-devel bash -c '
-            useradd -m builder
-            cp /pkg/PKGBUILD /home/builder/
-            chown builder:builder /home/builder/PKGBUILD
-            su builder -c "cd /home/builder && makepkg --printsrcinfo" > /pkg/.SRCINFO
-          '
+          set -Eeuo pipefail
+          # Values arrive via env, never interpolated into the script body as an expression.
+          sed -i "s|^pkgver=.*|pkgver=$VER|" PKGBUILD
+          sed -i "s|^pkgrel=.*|pkgrel=1|" PKGBUILD
+          # A fresh directory keeps the checkout and its .git out of the container.
+          stage=$(mktemp -d)
+          trap 'rm -rf "$stage"' EXIT
+          cp PKGBUILD "$stage/"
+          docker run --rm -i -v "$stage:/pkg" -w /pkg \
+            -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+            archlinux:base-devel bash -Eeuo pipefail -s <<'CTR'
+          trap 'chown -R "$HOST_UID:$HOST_GID" /pkg' EXIT
+          pacman -Syu --noconfirm --needed pacman-contrib >/dev/null
+          useradd -m builder
+          chown -R builder:builder /pkg
+          # updpkgsums fetches the source the bumped PKGBUILD points at, so a missing .deb
+          # fails here, before the AUR or GitHub is touched; then regenerates .SRCINFO.
+          su builder -s /bin/bash -c 'updpkgsums && makepkg --printsrcinfo > .SRCINFO'
+          CTR
+          cp "$stage/PKGBUILD" "$stage/.SRCINFO" .
+          git --no-pager diff --stat
 
-      - name: Commit and push changes
-        if: steps.version.outputs.updated == 'true'
+      # Warn-only per the AUR conventions: a failed build or lint must stop neither the
+      # publish nor the GitHub commit. A dispatch runs it even with no version bump to lint.
+      - name: Lint with namcap
+        if: steps.check.outputs.update == 'true' || github.event_name == 'workflow_dispatch'
+        continue-on-error: true
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add PKGBUILD .SRCINFO
-          git commit -m "Update to v${{ steps.version.outputs.latest }}"
-          git push
+          set -Eeuo pipefail
+          # A fresh directory keeps the checkout and its .git out of the container.
+          stage=$(mktemp -d)
+          trap 'rm -rf "$stage"' EXIT
+          cp PKGBUILD "$stage/"
+          docker run --rm -i -v "$stage:/pkg" -w /pkg \
+            -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+            archlinux:base-devel bash -Eeuo pipefail -s <<'CTR'
+          trap 'chown -R "$HOST_UID:$HOST_GID" /pkg' EXIT
+          pacman -Syu --noconfirm --needed namcap >/dev/null
+          useradd -m builder
+          chown -R builder:builder /pkg
+          # --nodeps: the WebKit/GTK deps are heavy and this package() only unpacks files.
+          # namcap still reports them as uninstalled, which is the expected trade.
+          su builder -s /bin/bash -c 'makepkg --nodeps --noconfirm -f' >/dev/null
+          echo "--- namcap PKGBUILD ---"
+          namcap PKGBUILD || true
+          echo "--- namcap package ---"
+          namcap ./*.pkg.tar.zst || true
+          CTR
 
+      # Every default-branch run rebuilds .SRCINFO from PKGBUILD, bump or not, so a
+      # PKGBUILD edited by hand on GitHub never goes out with an outdated .SRCINFO.
+      # Checksums are verified here but refreshed only by the bump above.
+      - name: Refresh .SRCINFO
+        if: github.event.repository.default_branch == '' || github.ref_name == github.event.repository.default_branch
+        run: |
+          set -Eeuo pipefail
+          # A fresh directory keeps the checkout and its .git out of the container.
+          stage=$(mktemp -d)
+          trap 'rm -rf "$stage"' EXIT
+          cp PKGBUILD "$stage/"
+          docker run --rm -i -v "$stage:/pkg" -w /pkg \
+            -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+            archlinux:base-devel bash -Eeuo pipefail -s <<'CTR'
+          trap 'chown -R "$HOST_UID:$HOST_GID" /pkg' EXIT
+          useradd -m builder
+          chown -R builder:builder /pkg
+          su builder -s /bin/bash -c 'makepkg --verifysource && makepkg --printsrcinfo > .SRCINFO'
+          CTR
+          cp "$stage/.SRCINFO" .
+
+      - name: Note non-default branch
+        if: github.event.repository.default_branch != '' && github.ref_name != github.event.repository.default_branch
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: echo "this run publishes nothing (ref $REF_NAME is not the default branch $DEFAULT_BRANCH)"
+
+      # Runs on every default-branch run, bump or not: a pkgrel changed by hand on GitHub,
+      # or a GitHub commit that failed after a good publish, is made good by a later run.
+      # It self-noops when the AUR is in sync. A schedule event carries no repository
+      # payload, so github.event.repository.default_branch is empty there; schedules only
+      # run on the default branch anyway.
       - name: Publish to AUR
-        if: steps.version.outputs.updated == 'true'
+        if: github.event.repository.default_branch == '' || github.ref_name == github.event.repository.default_branch
         env:
           AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
           AUR_USERNAME: ${{ secrets.AUR_USERNAME }}
           AUR_EMAIL: ${{ secrets.AUR_EMAIL }}
         run: |
+          set -Eeuo pipefail
+          umask 077
           mkdir -p ~/.ssh
-          echo "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/aur
-          chmod 600 ~/.ssh/aur
-          ssh-keyscan -t rsa,ecdsa,ed25519 aur.archlinux.org >> ~/.ssh/known_hosts 2>/dev/null
-          cat >> ~/.ssh/config <<'SSHEOF'
+
+          # install -m 600 /dev/stdin lands the key at mode 600 in one step; `> file` then
+          # `chmod` is world-readable for the write window. The CR strip keeps a CRLF-pasted
+          # secret from surfacing much later at push time as an opaque auth error.
+          printf '%s\n' "${AUR_SSH_PRIVATE_KEY//$'\r'/}" | install -m 600 /dev/stdin ~/.ssh/aur
+          ssh-keygen -y -f ~/.ssh/aur >/dev/null
+
+          # Pinned host keys. Runtime host-key discovery at connect time is TOFU: it trusts
+          # whatever answers on first connect. Fingerprints verified against
+          # https://wiki.archlinux.org/title/AUR:
+          #   ed25519  SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4
+          #   rsa      SHA256:5s5cIyReIfNNVGRFdDbe3hdYiI5OelHGpw2rOUud3Q8
+          install -m 600 /dev/stdin ~/.ssh/known_hosts <<'PIN'
+          aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN
+          aur.archlinux.org ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQDKF9vAFWdgm9Bi8uc+tYRBmXASBb5cB5iZsB7LOWWFeBrLp3r14w0/9S2vozjgqY5sJLDPONWoTTaVTbhe3vwO8CBKZTEt1AcWxuXNlRnk9FliR1/eNB9uz/7y1R0+c1Md+P98AJJSJWKN12nqIDIhjl2S1vOUvm7FNY43fU2knIhEbHybhwWeg+0wxpKwcAd/JeL5i92Uv03MYftOToUijd1pqyVFdJvQFhqD4v3M157jxS5FTOBrccAEjT+zYmFyD8WvKUa9vUclRddNllmBJdy4NyLB8SvVZULUPrP3QOlmzemeKracTlVOUG1wsDbxknF1BwSCU7CmU6UFP90kpWIyz66bP0bl67QAvlIc52Yix7pKJPbw85+zykvnfl2mdROsaT8p8R9nwCdFsBc9IiD0NhPEHcyHRwB8fokXTajk2QnGhL+zP5KnkmXnyQYOCUYo3EKMXIlVOVbPDgRYYT/XqvBuzq5S9rrU70KoI/S5lDnFfx/+lPLdtcnnEPk=
+          PIN
+
+          install -m 600 /dev/stdin ~/.ssh/config <<'SSH'
           Host aur.archlinux.org
-            IdentityFile ~/.ssh/aur
             User aur
-          SSHEOF
-          git clone ssh://aur@aur.archlinux.org/piebald-bin.git /tmp/aur-repo
-          cp PKGBUILD .SRCINFO /tmp/aur-repo/
-          cd /tmp/aur-repo
+            IdentityFile ~/.ssh/aur
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+          SSH
+
+          retry() {
+            local n=1
+            until "$@"; do
+              if [[ $n -ge 4 ]]; then return 1; fi
+              echo "attempt $n failed, retrying in $((n * 30))s"
+              sleep $((n * 30))
+              n=$((n + 1))
+            done
+          }
+          aur_repo=$(mktemp -d)
+          clone_aur() {
+            rm -rf "$aur_repo"
+            git clone ssh://aur@aur.archlinux.org/piebald-bin.git "$aur_repo"
+          }
+          # The AUR takes short maintenance windows that read as a hard clone failure.
+          retry clone_aur
+
+          # Never move the AUR backwards: if its pkgver-pkgrel is ahead of the tree's
+          # (someone published past GitHub, or upstream withdrew a version), stop red.
+          # pkgrel and epoch are part of the version so a hand bump on the AUR is not
+          # overwritten; vercmp is pacman's own order (sort -V disagrees with it).
+          aur_ver=$(grep '^pkgver=' "$aur_repo/PKGBUILD" | cut -d= -f2)
+          aur_rel=$(grep '^pkgrel=' "$aur_repo/PKGBUILD" | cut -d= -f2)
+          aur_epoch=$(sed -n 's/^epoch=//p' "$aur_repo/PKGBUILD")
+          our_ver=$(grep '^pkgver=' PKGBUILD | cut -d= -f2)
+          our_rel=$(grep '^pkgrel=' PKGBUILD | cut -d= -f2)
+          our_epoch=$(sed -n 's/^epoch=//p' PKGBUILD)
+          aur_version="${aur_epoch:+$aur_epoch:}$aur_ver-$aur_rel"
+          our_version="${our_epoch:+$our_epoch:}$our_ver-$our_rel"
+          order=$(docker run --rm archlinux:base-devel vercmp "$aur_version" "$our_version")
+          if [[ "$order" == 1 ]]; then
+            echo "::error::AUR is ahead of GitHub: AUR has $aur_version, tree has $our_version; refusing to publish an older version"
+            exit 1
+          fi
+
+          cp PKGBUILD .SRCINFO "$aur_repo/"
+          cd "$aur_repo"
           git config user.name "$AUR_USERNAME"
           git config user.email "$AUR_EMAIL"
           git add PKGBUILD .SRCINFO
-          git diff --cached --quiet && echo "No changes to commit" && exit 0
-          git commit -m "Update to v${{ steps.version.outputs.latest }}"
-          git push
+          if git diff --cached --quiet; then
+            echo "AUR already in sync"
+            exit 0
+          fi
+          # Message reads the tree, not the check step, so a run with update=false that
+          # repairs a hand-edited PKGBUILD still names the version it is publishing.
+          ver=$(grep '^pkgver=' PKGBUILD | cut -d= -f2)
+          git commit -m "Update to v$ver"
+          retry git push
+
+      # Last, so main never advertises a version the AUR does not have.
+      - name: Commit and push changes
+        if: steps.check.outputs.update == 'true' && (github.event.repository.default_branch == '' || github.ref_name == github.event.repository.default_branch)
+        env:
+          VER: ${{ steps.check.outputs.ver }}
+        run: |
+          set -Eeuo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "nothing to commit"
+            exit 0
+          fi
+          git commit -m "Update to v$VER"
+          pushed=0
+          for _ in 1 2 3; do
+            if git push origin "HEAD:$GITHUB_REF_NAME"; then pushed=1; break; fi
+            # Rebasing drops the commit outright when the tip already carries the change.
+            git pull --rebase origin "$GITHUB_REF_NAME"
+          done
+          if [[ $pushed -ne 1 ]]; then
+            echo "::error::push to $GITHUB_REF_NAME failed after 3 attempts"
+            exit 1
+          fi
